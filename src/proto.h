@@ -33,6 +33,13 @@
 /* Max allowed skew of handshake timestamps, in seconds. */
 #define FWD_TS_MAX_SKEW 60
 
+/* Transport-layer byte mask: every UDP datagram exchanged between server and
+ * client has every byte XORed with this value on the wire. It is applied after
+ * building a message and undone before parsing, so the protocol itself is
+ * unchanged. */
+#define FWD_WIRE_MASK 0xA5
+void fwd_wire_mask(uint8_t *buf, size_t len);
+
 struct fwd_addr {
     uint32_t ip;   /* host byte order */
     uint16_t port; /* host byte order */

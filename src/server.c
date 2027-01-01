@@ -50,6 +50,7 @@ struct server {
 
     uint8_t *rx;
     uint8_t *tx;
+    uint8_t *wire; /* scratch buffer for the masked transport copy */
 };
 
 /* Binds a UDP socket. The control port may be IPv4 or IPv6 (an IPv6 bind also
@@ -114,7 +115,9 @@ static void tx_to_client(void *ctx, const uint8_t *buf, size_t len)
 
     if (!s->have_client)
         return;
-    if (sendto(s->ctl_fd, buf, len, 0, (struct sockaddr *)&s->client, s->client_slen) < 0)
+    memcpy(s->wire, buf, len);
+    fwd_wire_mask(s->wire, len);
+    if (sendto(s->ctl_fd, s->wire, len, 0, (struct sockaddr *)&s->client, s->client_slen) < 0)
         ufw_ratelog_emit(&s->rl_bad_data, "WARN", "[" EP_NAME "] failed to send to client: %s",
                          strerror(errno));
 }
@@ -189,6 +192,7 @@ static void on_ctl_readable(struct server *s)
         }
         if (n < 1)
             continue;
+        fwd_wire_mask(s->rx, (size_t)n);
 
         if (s->rx[0] == FWD_TYPE_HELLO) {
             uint64_t ts = 0;
@@ -232,7 +236,9 @@ static void on_ctl_readable(struct server *s)
                 s->client_last_ts = ts;
             /* Reply with an ACK: echo the client timestamp and add our own. */
             fwd_ack_build(s->key, ts, ufw_realtime_s(), s->ack);
-            if (sendto(s->ctl_fd, s->ack, sizeof(s->ack), 0, (struct sockaddr *)&src, slen) < 0)
+            memcpy(s->wire, s->ack, sizeof(s->ack));
+            fwd_wire_mask(s->wire, sizeof(s->ack));
+            if (sendto(s->ctl_fd, s->wire, sizeof(s->ack), 0, (struct sockaddr *)&src, slen) < 0)
                 ufw_ratelog_emit(&s->rl_bad_hello, "WARN",
                                  "[" EP_NAME "] failed to send handshake ACK: %s", strerror(errno));
             continue;
@@ -370,7 +376,8 @@ int server_main(const char *cfg_path)
 
     s.rx = malloc(UFW_MAX_PKT);
     s.tx = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
-    if (!s.rx || !s.tx) {
+    s.wire = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
+    if (!s.rx || !s.tx || !s.wire) {
         log_error("[" EP_NAME "] out of memory");
         goto out;
     }
@@ -440,6 +447,7 @@ out:
     dupsend_free(&s.dup);
     free(s.rx);
     free(s.tx);
+    free(s.wire);
     if (s.epfd >= 0)
         close(s.epfd);
     if (s.ctl_fd >= 0)

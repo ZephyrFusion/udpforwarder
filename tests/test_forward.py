@@ -25,6 +25,8 @@ TYPE_DATA = 0x01
 TYPE_ACK = 0x02
 TYPE_DATA_SEQ = 0x03
 TS_SKEW = 60
+WIRE_XOR = 0xA5
+WIRE_XOR_TABLE = bytes(b ^ WIRE_XOR for b in range(256))
 
 
 # ---------------------------------------------------------------- helpers
@@ -58,6 +60,11 @@ def derive_key(psk_hex=PSK_HEX):
     person = b"udpfwd01" + b"\0" * 8
     return hashlib.blake2b(b"", digest_size=32, key=master, salt=salt,
                            person=person).digest()
+
+
+def wire_mask(data):
+    """Transport mask between server and client: every byte XOR 0xA5."""
+    return data.translate(WIRE_XOR_TABLE)
 
 
 def hello_pkt(key, ts=None, mac_key=None):
@@ -310,14 +317,15 @@ def test_ack_protocol():
         s.bind(("127.0.0.1", 0))
         s.settimeout(2)
         ts = int(time.time())
-        s.sendto(hello_pkt(key, ts), ("127.0.0.1", env.control_port))
-        ack = s.recv(1024)
-        check_ack(ack, key, ts)
+        s.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        raw_ack = s.recv(1024)
+        assert raw_ack[0] == (TYPE_ACK ^ WIRE_XOR), f"ACK is not masked on the wire: {raw_ack[0]:#04x}"
+        check_ack(wire_mask(raw_ack), key, ts)
 
         # the second handshake (heartbeat) must be ACKed too
         ts2 = int(time.time()) + 1
-        s.sendto(hello_pkt(key, ts2), ("127.0.0.1", env.control_port))
-        check_ack(s.recv(1024), key, ts2)
+        s.sendto(wire_mask(hello_pkt(key, ts2)), ("127.0.0.1", env.control_port))
+        check_ack(wire_mask(s.recv(1024)), key, ts2)
         s.close()
     finally:
         env.stop()
@@ -365,7 +373,7 @@ def test_reject_bad_mac():
         s.bind(("127.0.0.1", 0))
         s.settimeout(1.0)
         wrong = derive_key("ff" * 32)
-        s.sendto(hello_pkt(wrong), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(wrong)), ("127.0.0.1", env.control_port))
         assert recv_or_none(s, 1.0) is None, "handshake with a wrong psk was answered"
         s.close()
         assert "MAC verification failed" in env.server.text()
@@ -383,9 +391,9 @@ def test_reject_stale_and_future_ts():
         s.bind(("127.0.0.1", 0))
         s.settimeout(1.0)
         now = int(time.time())
-        s.sendto(hello_pkt(key, now - 300), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, now - 300)), ("127.0.0.1", env.control_port))
         assert recv_or_none(s) is None, "handshake with a stale timestamp was answered"
-        s.sendto(hello_pkt(key, now + 300), ("127.0.0.1", env.control_port))
+        s.sendto(wire_mask(hello_pkt(key, now + 300)), ("127.0.0.1", env.control_port))
         assert recv_or_none(s) is None, "handshake with a future timestamp was answered"
         s.close()
         assert "timestamp is off by more than" in env.server.text()
@@ -404,13 +412,13 @@ def test_reject_replayed_hello():
         a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         a.bind(("127.0.0.1", 0))
         a.settimeout(1.0)
-        a.sendto(pkt, ("127.0.0.1", env.control_port))
-        check_ack(a.recv(1024), key, ts)
+        a.sendto(wire_mask(pkt), ("127.0.0.1", env.control_port))
+        check_ack(wire_mask(a.recv(1024)), key, ts)
 
         b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         b.bind(("127.0.0.1", 0))
         b.settimeout(1.0)
-        b.sendto(pkt, ("127.0.0.1", env.control_port))
+        b.sendto(wire_mask(pkt), ("127.0.0.1", env.control_port))
         assert recv_or_none(b) is None, "replayed handshake got an ACK"
         a.close()
         b.close()
@@ -677,13 +685,13 @@ def test_server_sends_two_copies_and_dedups_upstream():
         ctl.bind(("127.0.0.1", 0))
         ctl.settimeout(2)
         ts = int(time.time())
-        ctl.sendto(hello_pkt(key, ts), ("127.0.0.1", env.control_port))
-        check_ack(ctl.recv(1024), key, ts)
+        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        check_ack(wire_mask(ctl.recv(1024)), key, ts)
 
         # downstream: one datagram from the internet -> two copies on the control port
         c = inet_client()
         c.sendto(b"down", ("127.0.0.1", env.data_port))
-        copies = [ctl.recv(2048), ctl.recv(2048)]
+        copies = [wire_mask(ctl.recv(2048)), wire_mask(ctl.recv(2048))]
         for pkt in copies:
             assert pkt[0] == TYPE_DATA_SEQ, f"expected a 0x03 message, got {pkt[0]:#04x}"
             seq, ip, port = struct.unpack(">IIH", pkt[1:11])
@@ -694,21 +702,21 @@ def test_server_sends_two_copies_and_dedups_upstream():
         # upstream: the same datagram twice -> forwarded to the internet client once
         ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
         for _ in range(2):
-            ctl.sendto(data_seq_pkt(1, ip, port, b"up"), ("127.0.0.1", env.control_port))
+            ctl.sendto(wire_mask(data_seq_pkt(1, ip, port, b"up")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"up"
         assert recv_or_none(c, 0.5) is None, "the duplicate copy was forwarded"
 
         # a new sequence number is forwarded again
-        ctl.sendto(data_seq_pkt(2, ip, port, b"up2"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(2, ip, port, b"up2")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"up2"
 
         # a copy that turns up after a newer sequence number was admitted is still
         # a duplicate (the window must have moved with the newest number)
-        ctl.sendto(data_seq_pkt(10, ip, port, b"ten"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"ten"
-        ctl.sendto(data_seq_pkt(11, ip, port, b"eleven"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(11, ip, port, b"eleven")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"eleven"
-        ctl.sendto(data_seq_pkt(10, ip, port, b"ten again"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(10, ip, port, b"ten again")), ("127.0.0.1", env.control_port))
         assert recv_or_none(c, 0.5) is None, "a late duplicate copy was forwarded"
 
         # A number far below the newest one is not a duplicate: only numbers that
@@ -716,16 +724,16 @@ def test_server_sends_two_copies_and_dedups_upstream():
         # that restarts and starts counting from 0 again; before, everything the new
         # run sent was dropped as stale because it was more than the window behind
         # the newest number (see tests/test_dedup.c for the same thing in isolation).
-        ctl.sendto(data_seq_pkt(2048, ip, port, b"far"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(2048, ip, port, b"far")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"far"
-        ctl.sendto(data_seq_pkt(0, ip, port, b"restarted"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"restarted"
         # ... and its own second copy is still dropped
-        ctl.sendto(data_seq_pkt(0, ip, port, b"restarted"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_seq_pkt(0, ip, port, b"restarted")), ("127.0.0.1", env.control_port))
         assert recv_or_none(c, 0.5) is None, "a duplicate copy was forwarded"
 
         # the legacy 0x01 format is still understood
-        ctl.sendto(data_pkt(ip, port, b"legacy"), ("127.0.0.1", env.control_port))
+        ctl.sendto(wire_mask(data_pkt(ip, port, b"legacy")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"legacy"
         ctl.close()
         c.close()
@@ -752,16 +760,19 @@ psk = {PSK_HEX}
     srv.settimeout(3)
     try:
         key = derive_key()
-        hello, addr = srv.recvfrom(1024)
+        raw_hello, addr = srv.recvfrom(1024)
+        assert raw_hello[0] == (TYPE_HELLO ^ WIRE_XOR), (
+            f"expected a masked handshake, got {raw_hello[0]:#04x}")
+        hello = wire_mask(raw_hello)
         assert hello[0] == TYPE_HELLO, f"expected a handshake, got {hello[0]:#04x}"
-        srv.sendto(ack_pkt(key, struct.unpack(">Q", hello[1:9])[0]), addr)
+        srv.sendto(wire_mask(ack_pkt(key, struct.unpack(">Q", hello[1:9])[0])), addr)
 
         ip, port = ip4_int("203.0.113.9"), 4242
         for _ in range(2):
-            srv.sendto(data_seq_pkt(7, ip, port, b"ping"), addr)
+            srv.sendto(wire_mask(data_seq_pkt(7, ip, port, b"ping")), addr)
         wait_until(lambda: svc.hits == 1, 5, desc="local service got the datagram once")
 
-        replies = [srv.recv(2048), srv.recv(2048)]
+        replies = [wire_mask(srv.recv(2048)), wire_mask(srv.recv(2048))]
         for pkt in replies:
             assert pkt[0] == TYPE_DATA_SEQ, f"expected a 0x03 message, got {pkt[0]:#04x}"
             seq, rip, rport = struct.unpack(">IIH", pkt[1:11])
@@ -785,12 +796,12 @@ def test_single_copy_mode_keeps_the_legacy_format():
         ctl.bind(("127.0.0.1", 0))
         ctl.settimeout(2)
         ts = int(time.time())
-        ctl.sendto(hello_pkt(key, ts), ("127.0.0.1", env.control_port))
-        check_ack(ctl.recv(1024), key, ts)
+        ctl.sendto(wire_mask(hello_pkt(key, ts)), ("127.0.0.1", env.control_port))
+        check_ack(wire_mask(ctl.recv(1024)), key, ts)
 
         c = inet_client()
         c.sendto(b"down", ("127.0.0.1", env.data_port))
-        pkt = ctl.recv(2048)
+        pkt = wire_mask(ctl.recv(2048))
         assert pkt[0] == TYPE_DATA, f"expected the legacy 0x01 format, got {pkt[0]:#04x}"
         assert pkt[7:] == b"down", pkt[7:]
         assert recv_or_none(ctl, 0.5) is None, "duplication is off, only one copy may be sent"
@@ -798,7 +809,7 @@ def test_single_copy_mode_keeps_the_legacy_format():
         # legacy upstream datagrams are forwarded without duplicate suppression
         ip, port = ip4_int("127.0.0.1"), c.getsockname()[1]
         for _ in range(2):
-            ctl.sendto(data_pkt(ip, port, b"up"), ("127.0.0.1", env.control_port))
+            ctl.sendto(wire_mask(data_pkt(ip, port, b"up")), ("127.0.0.1", env.control_port))
         assert c.recv(2048) == b"up"
         assert c.recv(2048) == b"up"
         ctl.close()

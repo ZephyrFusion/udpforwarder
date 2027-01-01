@@ -115,6 +115,12 @@ uint32_t fwd_seq_unpack(const uint8_t in[FWD_SEQ_LEN])
            (uint32_t)in[3];
 }
 
+void fwd_wire_mask(uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        buf[i] ^= FWD_WIRE_MASK;
+}
+
 static void put_be64(uint8_t *out, uint64_t v)
 {
     for (int i = 0; i < 8; i++)

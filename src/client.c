@@ -68,6 +68,7 @@ struct client {
 
     uint8_t *rx;
     uint8_t *tx;
+    uint8_t *wire; /* scratch buffer for the masked transport copy */
 };
 
 /* Parses "host + port" into ss; IPv6 literals are only accepted when allow_v6 is set. */
@@ -225,6 +226,7 @@ static void send_hello(struct client *c)
     uint64_t ts = ufw_realtime_s();
 
     fwd_hello_build(c->key, ts, pkt);
+    fwd_wire_mask(pkt, sizeof(pkt));
     c->recent_ts[c->recent_pos] = ts;
     c->recent_pos = (c->recent_pos + 1) % (int)(sizeof(c->recent_ts) / sizeof(c->recent_ts[0]));
     if (c->recent_cnt < (int)(sizeof(c->recent_ts) / sizeof(c->recent_ts[0])))
@@ -297,6 +299,7 @@ static void on_ctl_readable(struct client *c)
         }
         if (n < 1)
             continue;
+        fwd_wire_mask(c->rx, (size_t)n);
 
         if (c->rx[0] == FWD_TYPE_ACK) {
             handle_ack(c, c->rx, (size_t)n);
@@ -395,7 +398,9 @@ static void tx_to_server(void *ctx, const uint8_t *buf, size_t len)
 {
     struct client *c = ctx;
 
-    if (send(c->ctl_fd, buf, len, 0) < 0)
+    memcpy(c->wire, buf, len);
+    fwd_wire_mask(c->wire, len);
+    if (send(c->ctl_fd, c->wire, len, 0) < 0)
         ufw_ratelog_emit(&c->rl_ctl, "WARN", "[" EP_NAME "] failed to send to server: %s",
                          strerror(errno));
 }
@@ -488,7 +493,8 @@ int client_main(const char *cfg_path)
     evs = calloc((size_t)c.ncap + 2, sizeof(*evs));
     c.rx = malloc(UFW_MAX_PKT);
     c.tx = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
-    if (!c.maps || !evs || !c.rx || !c.tx) {
+    c.wire = malloc(UFW_MAX_PKT + FWD_DATA_SEQ_HDR_LEN);
+    if (!c.maps || !evs || !c.rx || !c.tx || !c.wire) {
         log_error("[" EP_NAME "] out of memory");
         goto out;
     }
@@ -616,6 +622,7 @@ out:
     free(evs);
     free(c.rx);
     free(c.tx);
+    free(c.wire);
     if (c.epfd >= 0)
         close(c.epfd);
     if (c.ctl_fd >= 0)

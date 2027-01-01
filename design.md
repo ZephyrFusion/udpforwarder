@@ -34,6 +34,11 @@ counting from 0 again. With
 `duplicate_copies = 1` the sequence number is left out and every datagram is sent
 once, which keeps the wire format compatible with older builds.
 
+All UDP datagrams exchanged between the server and the client on the control
+port are XOR-masked on the wire: every byte is XORed with `0xA5` (0b10100101)
+before sending and restored on receipt. This is a transport-layer detail only;
+the message formats below describe the unmasked protocol.
+
 The first byte of every message on the control port is a type, so data messages from the
 server to the client also carry a 0x01 prefix (0x01 + 48-bit header + payload) so that they
 can be told apart from the 0x02 ACK.
